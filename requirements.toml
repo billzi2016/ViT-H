@@ -18,6 +18,8 @@ dependencies = [
     "torchvision>=0.17.0",
     # 训练曲线绘制
     "matplotlib>=3.8.0",
+    # 训练进度条
+    "tqdm>=4.66.0",
 ]
 
 [project.optional-dependencies]

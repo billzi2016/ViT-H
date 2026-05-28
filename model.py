@@ -6,10 +6,12 @@ ViT-H/14 模型实现
 - Transformer 层数: 32
 - 注意力头数: 16
 - MLP 维度: 5120
+- 注意力: F.scaled_dot_product_attention（自动走 Flash Attention 内核）
 """
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class PatchEmbedding(nn.Module):
@@ -22,44 +24,61 @@ class PatchEmbedding(nn.Module):
         super().__init__()
         assert image_size % patch_size == 0, "图像大小必须能被图块大小整除"
         self.num_patches = (image_size // patch_size) ** 2  # 共 576 个图块
-        # 卷积等价于对每个图块做线性投影
         self.proj = nn.Conv2d(in_channels, embed_dim, kernel_size=patch_size, stride=patch_size)
 
     def forward(self, x):
-        # x: (B, C, H, W)
-        x = self.proj(x)              # (B, D, H/P, W/P)
-        x = x.flatten(2).transpose(1, 2)  # (B, N, D)，N=num_patches
-        return x
+        x = self.proj(x)                    # (B, D, H/P, W/P)
+        return x.flatten(2).transpose(1, 2) # (B, N, D)
 
 
 class TransformerBlock(nn.Module):
     """
-    标准 Pre-LN Transformer 块：
-      x → LayerNorm → Multi-Head Self-Attention → 残差连接
-        → LayerNorm → MLP (GELU) → 残差连接
+    Pre-LN Transformer 块，注意力使用 F.scaled_dot_product_attention。
+    PyTorch 2.0+ 会自动调度到 Flash Attention（CUDA）或 Memory-Efficient Attention，
+    相比 nn.MultiheadAttention 显存从 O(N²) 降至 O(N)，速度更快。
     """
 
     def __init__(self, embed_dim=1280, num_heads=16, mlp_dim=5120, dropout=0.1):
         super().__init__()
+        assert embed_dim % num_heads == 0
+        self.num_heads = num_heads
+        self.head_dim  = embed_dim // num_heads
+        self.dropout   = dropout
+
         self.norm1 = nn.LayerNorm(embed_dim)
-        # batch_first=True：输入形状为 (B, N, D)，符合 ViT 约定
-        self.attn = nn.MultiheadAttention(embed_dim, num_heads, dropout=dropout, batch_first=True)
+        # 合并 Q/K/V 投影为一个矩阵，减少内存碎片
+        self.qkv  = nn.Linear(embed_dim, 3 * embed_dim, bias=True)
+        self.proj = nn.Linear(embed_dim, embed_dim)         # 输出投影
+
         self.norm2 = nn.LayerNorm(embed_dim)
         self.mlp = nn.Sequential(
             nn.Linear(embed_dim, mlp_dim),
-            nn.GELU(),                 # ViT 使用 GELU 而非 ReLU
+            nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(mlp_dim, embed_dim),
             nn.Dropout(dropout),
         )
 
     def forward(self, x):
-        # Pre-LN 注意力（先归一化再做注意力）
+        B, N, D = x.shape
+
+        # ── 自注意力 ──────────────────────────────────────────────────────────
         normed = self.norm1(x)
-        attn_out, _ = self.attn(normed, normed, normed)  # Q=K=V，自注意力
-        x = x + attn_out                                  # 残差
-        # Pre-LN MLP
-        x = x + self.mlp(self.norm2(x))                  # 残差
+        # 一次矩阵乘法拆出 Q/K/V，形状 (B, num_heads, N, head_dim)
+        qkv = self.qkv(normed).reshape(B, N, 3, self.num_heads, self.head_dim)
+        qkv = qkv.permute(2, 0, 3, 1, 4)   # (3, B, H, N, head_dim)
+        q, k, v = qkv.unbind(0)
+
+        # scaled_dot_product_attention：PyTorch 自动选择 Flash Attention 内核
+        attn_out = F.scaled_dot_product_attention(
+            q, k, v,
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+        attn_out = attn_out.transpose(1, 2).reshape(B, N, D)  # (B, N, D)
+        x = x + self.proj(attn_out)                            # 残差
+
+        # ── MLP ───────────────────────────────────────────────────────────────
+        x = x + self.mlp(self.norm2(x))
         return x
 
 
@@ -73,7 +92,7 @@ class ViTH(nn.Module):
     结构:
         1. Patch Embedding：图像 → 576 个图块向量
         2. 追加 [CLS] token，叠加可学习位置编码
-        3. 32 层 Transformer Block
+        3. 32 层 Transformer Block（Flash Attention）
         4. 取 [CLS] token 输出 → LayerNorm → 全连接分类头
     """
 
@@ -91,25 +110,20 @@ class ViTH(nn.Module):
     ):
         super().__init__()
 
-        # 图块嵌入层
         self.patch_embed = PatchEmbedding(image_size, patch_size, in_channels, embed_dim)
         num_patches = self.patch_embed.num_patches  # 576
 
-        # 分类 token，训练时被优化
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
         # 可学习位置编码，长度 = num_patches + 1（含 CLS）
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches + 1, embed_dim))
-        self.pos_drop = nn.Dropout(dropout)
+        self.pos_drop  = nn.Dropout(dropout)
 
-        # 32 层 Transformer
         self.blocks = nn.ModuleList([
             TransformerBlock(embed_dim, num_heads, mlp_dim, dropout)
             for _ in range(depth)
         ])
 
-        # 最终归一化层
         self.norm = nn.LayerNorm(embed_dim)
-        # 分类头：仅使用 CLS token
         self.head = nn.Linear(embed_dim, num_classes)
 
         self._init_weights()
@@ -130,21 +144,17 @@ class ViTH(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B = x.size(0)
 
-        # 1) 图块嵌入: (B, 576, 1280)
-        x = self.patch_embed(x)
+        x = self.patch_embed(x)                          # (B, 576, 1280)
 
-        # 2) 拼接 CLS token 并加位置编码
-        cls = self.cls_token.expand(B, -1, -1)          # (B, 1, 1280)
-        x = torch.cat([cls, x], dim=1)                  # (B, 577, 1280)
+        cls = self.cls_token.expand(B, -1, -1)
+        x = torch.cat([cls, x], dim=1)                   # (B, 577, 1280)
         x = self.pos_drop(x + self.pos_embed)
 
-        # 3) 32 层 Transformer
         for block in self.blocks:
             x = block(x)
 
-        # 4) 取 CLS token → 归一化 → 分类
-        x = self.norm(x[:, 0])   # (B, 1280)
-        return self.head(x)      # (B, num_classes)
+        x = self.norm(x[:, 0])   # CLS token
+        return self.head(x)
 
 
 if __name__ == "__main__":
