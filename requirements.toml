@@ -1,0 +1,28 @@
+# ViT-H / CIFAR-10 依赖声明
+# 使用方式（pip）:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+#   pip install matplotlib
+#
+# 使用方式（uv）:
+#   uv pip install -r requirements.toml
+
+[project]
+name        = "vit-h-cifar10"
+version     = "1.0.0"
+description = "ViT-H/14 在 CIFAR-10 上的训练实验（336×336 双三次插值）"
+requires-python = ">=3.10"
+
+dependencies = [
+    # PyTorch（GPU 版本请另行安装对应 CUDA 轮子）
+    "torch>=2.2.0",
+    "torchvision>=0.17.0",
+    # 训练曲线绘制
+    "matplotlib>=3.8.0",
+]
+
+[project.optional-dependencies]
+# 开发工具（代码格式化、类型检查）
+dev = [
+    "black>=24.0.0",
+    "ruff>=0.4.0",
+]
