@@ -62,23 +62,24 @@ class TransformerBlock(nn.Module):
     def forward(self, x):
         B, N, D = x.shape
 
-        # ── 自注意力 ──────────────────────────────────────────────────────────
+        # ── Pre-LN 自注意力（先归一化再做注意力）────────────────────────────────
         normed = self.norm1(x)
-        # 一次矩阵乘法拆出 Q/K/V，形状 (B, num_heads, N, head_dim)
+        # 一次矩阵乘法同时算出 Q/K/V，避免三次单独乘法的显存碎片
         qkv = self.qkv(normed).reshape(B, N, 3, self.num_heads, self.head_dim)
         qkv = qkv.permute(2, 0, 3, 1, 4)   # (3, B, H, N, head_dim)
-        q, k, v = qkv.unbind(0)
+        q, k, v = qkv.unbind(0)             # 各自形状 (B, H, N, head_dim)
 
-        # scaled_dot_product_attention：PyTorch 自动选择 Flash Attention 内核
+        # scaled_dot_product_attention：PyTorch 自动调度到 Flash Attention 内核
+        # 显存从 O(N²) 降到 O(N)，H100 上比标准注意力快 ~2-4×
         attn_out = F.scaled_dot_product_attention(
             q, k, v,
             dropout_p=self.dropout if self.training else 0.0,
         )
-        attn_out = attn_out.transpose(1, 2).reshape(B, N, D)  # (B, N, D)
-        x = x + self.proj(attn_out)                            # 残差
+        attn_out = attn_out.transpose(1, 2).reshape(B, N, D)  # 还原 (B, N, D)
+        x = x + self.proj(attn_out)                            # 残差连接
 
-        # ── MLP ───────────────────────────────────────────────────────────────
-        x = x + self.mlp(self.norm2(x))
+        # ── Pre-LN MLP ────────────────────────────────────────────────────────
+        x = x + self.mlp(self.norm2(x))                        # 残差连接
         return x
 
 
@@ -144,17 +145,21 @@ class ViTH(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B = x.size(0)
 
-        x = self.patch_embed(x)                          # (B, 576, 1280)
+        # 1) 图块嵌入：图像切块 → 线性投影 (B, 576, 1280)
+        x = self.patch_embed(x)
 
-        cls = self.cls_token.expand(B, -1, -1)
+        # 2) 拼接 [CLS] token 并叠加可学习位置编码
+        cls = self.cls_token.expand(B, -1, -1)           # (B, 1, 1280)
         x = torch.cat([cls, x], dim=1)                   # (B, 577, 1280)
         x = self.pos_drop(x + self.pos_embed)
 
+        # 3) 32 层 Transformer Block（Flash Attention）
         for block in self.blocks:
             x = block(x)
 
-        x = self.norm(x[:, 0])   # CLS token
-        return self.head(x)
+        # 4) 取 [CLS] token → 归一化 → 分类头
+        x = self.norm(x[:, 0])   # (B, 1280)
+        return self.head(x)      # (B, num_classes)
 
 
 if __name__ == "__main__":
