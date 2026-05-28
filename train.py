@@ -26,9 +26,9 @@ from model import ViTH
 
 # ── 超参数 ─────────────────────────────────────────────────────────────────────
 IMAGE_SIZE          = 336
-BATCH_SIZE          = 256    # H100 80 GB 宽裕，拉大以充分利用带宽
+BATCH_SIZE          = 32     # 可按显存调大，H100 80GB 可用 256+
 EPOCHS              = 100
-LR                  = 1e-3   # 更大 batch 对应更大 lr（linear scaling rule）
+LR                  = 3e-4   # AdamW 初始学习率
 WEIGHT_DECAY        = 0.05
 EARLY_STOP_PATIENCE = 5
 LABEL_SMOOTHING     = 0.1
